@@ -66,4 +66,15 @@ def build_picks(games_df: pd.DataFrame) -> pd.DataFrame:
             "odds": row["home_odds_american"],
         })
 
-    return pd.DataFrame(picks).sort_values("confidence", ascending=False)
+    picks_df = pd.DataFrame(picks)
+    if picks_df.empty:
+        return picks_df
+
+    picks_df = picks_df.sort_values("confidence", ascending=False)
+
+    # Un mismo partido puede aparecer una vez por cada casa de apuestas
+    # (distintas cuotas). Nos quedamos solo con la fila de mayor confianza
+    # por partido, para no repetir el mismo pick varias veces en el tablero.
+    picks_df = picks_df.drop_duplicates(subset=["home_team", "away_team"], keep="first")
+
+    return picks_df.reset_index(drop=True)
