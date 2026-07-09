@@ -1,10 +1,10 @@
 """
 generate_todays_picks.py
 Pipeline completo: trae cuotas de hoy, arma features, corre AMBOS
-modelos, calcula el edge contra el mercado, y muestra los picks.
+modelos, calcula el edge contra el mercado, y devuelve los picks.
 
-USO:
-    python generate_todays_picks.py
+Se puede correr directo desde terminal (python generate_todays_picks.py)
+O importar generate_picks() desde otro archivo (lo usa api/main.py).
 """
 
 import sys
@@ -19,11 +19,11 @@ import torch
 from data.fetch_odds import fetch_current_odds
 from data.fetch_stats import get_schedule, get_pitcher_recent_stats, get_team_last_n_games_record
 from models.train_dl_model import PicksNet
-from models.ensemble import build_picks, ML_WEIGHT, DL_WEIGHT
+from models.ensemble import build_picks
 
 SEASON = 2026
-ML_MODEL_PATH = "models/artifacts/xgb_moneyline.joblib"
-DL_MODEL_PATH = "models/artifacts/dl_moneyline.pt"
+ML_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/artifacts/xgb_moneyline.joblib")
+DL_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/artifacts/dl_moneyline.pt")
 
 ML_FEATURES = [
     "home_pitcher_era", "away_pitcher_era",
@@ -37,7 +37,6 @@ DL_NUMERIC_FEATURES = [
     "home_team_win_pct_last10", "away_team_win_pct_last10",
 ]
 
-# Mismos IDs que usa build_historical_dataset.py
 TEAM_IDS = {
     "Arizona Diamondbacks": 109, "Atlanta Braves": 144, "Baltimore Orioles": 110,
     "Boston Red Sox": 111, "Chicago Cubs": 112, "Chicago White Sox": 145,
@@ -54,7 +53,6 @@ TEAM_IDS = {
 
 
 def build_todays_features() -> pd.DataFrame:
-    """Arma features para los juegos de hoy (mismo shape que el dataset histórico)."""
     schedule = get_schedule()
     if schedule.empty:
         return pd.DataFrame()
@@ -98,7 +96,7 @@ def build_todays_features() -> pd.DataFrame:
 
 
 def load_dl_model(path: str):
-    checkpoint = torch.load(path, weights_only=False)
+    checkpoint = torch.load(path, weights_only=False, map_location="cpu")
     model = PicksNet(n_teams=checkpoint["n_teams"], n_numeric=len(DL_NUMERIC_FEATURES))
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
@@ -114,9 +112,7 @@ def predict_dl(model, checkpoint, features_df: pd.DataFrame) -> pd.Series:
     home_idx = features_df["home_team_id"].map(team_id_to_idx)
     away_idx = features_df["away_team_id"].map(team_id_to_idx)
 
-    # Si algún equipo no estaba en el dataset de entrenamiento, no podemos predecirlo
     valid_mask = home_idx.notna() & away_idx.notna()
-
     preds = pd.Series(np.nan, index=features_df.index)
     if valid_mask.sum() == 0:
         return preds
@@ -132,27 +128,25 @@ def predict_dl(model, checkpoint, features_df: pd.DataFrame) -> pd.Series:
     return preds
 
 
-def main():
-    print("1/4 - Trayendo cuotas de hoy...")
+def generate_picks() -> pd.DataFrame:
+    """
+    Función principal reutilizable. Devuelve un DataFrame con los picks
+    del día (puede estar vacío si no hay juegos o no hay edge suficiente).
+    Lanza una excepción si falla algo crítico (ej. modelos no encontrados).
+    """
     odds_df = fetch_current_odds()
     if odds_df.empty:
-        print("No hay cuotas disponibles ahora mismo (puede que no haya juegos hoy). Terminando.")
-        return
+        return pd.DataFrame()
 
-    print("2/4 - Armando features de los juegos de hoy...")
     features_df = build_todays_features()
     if features_df.empty:
-        print("No hay juegos programados hoy. Terminando.")
-        return
+        return pd.DataFrame()
 
-    print("3/4 - Cargando modelos y generando predicciones...")
     ml_model = joblib.load(ML_MODEL_PATH)
     dl_model, dl_checkpoint = load_dl_model(DL_MODEL_PATH)
 
     features_df["ml_prob_home"] = ml_model.predict_proba(features_df[ML_FEATURES])[:, 1]
     features_df["dl_prob_home"] = predict_dl(dl_model, dl_checkpoint, features_df)
-
-    # Nos quedamos solo con juegos donde ambos modelos pudieron predecir
     features_df = features_df.dropna(subset=["ml_prob_home", "dl_prob_home"])
 
     merged = odds_df.merge(
@@ -160,13 +154,18 @@ def main():
         on=["home_team", "away_team"],
         how="inner",
     )
-
     if merged.empty:
-        print("No se pudieron cruzar cuotas con features (revisa nombres de equipos entre fuentes).")
-        return
+        return pd.DataFrame()
 
+    return build_picks(merged)
+
+
+def main():
+    print("1/4 - Trayendo cuotas de hoy...")
+    print("2/4 - Armando features de los juegos de hoy...")
+    print("3/4 - Cargando modelos y generando predicciones...")
     print("4/4 - Calculando edge y armando picks...")
-    picks = build_picks(merged)
+    picks = generate_picks()
 
     if picks.empty:
         print("\nHoy no hay ningún pick con edge suficiente (esto es normal y sano, no siempre hay valor).")

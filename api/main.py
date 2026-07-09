@@ -1,27 +1,34 @@
 """
 main.py
-API FastAPI que expone los picks generados. Tu frontend en Netlify
-(camilorey.netlify.app) le hace fetch a esto, ej:
+API FastAPI que expone los picks generados con los modelos REALES.
 
-  fetch("https://tu-backend.up.railway.app/picks/today")
-
-Deploy sugerido: Railway o Render (tienen plan gratuito/barato,
-soportan Python out-of-the-box, y te dan variables de entorno fácil).
+Para no recalcular todo (llamadas a APIs externas + inferencia de
+modelos) en cada request, se guarda un cache en memoria que se
+refresca cada CACHE_HOURS horas.
 """
+
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from datetime import datetime, timedelta
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-import pandas as pd
+
+from generate_todays_picks import generate_picks
 
 app = FastAPI(title="MLB Picks Engine")
 
-# Permite que tu frontend en Netlify llame a esta API sin bloqueo CORS.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://camilorey.netlify.app", "http://localhost:8888"],
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+CACHE_HOURS = 3
+_cache = {"data": None, "timestamp": None}
 
 
 @app.get("/")
@@ -31,31 +38,33 @@ def root():
 
 @app.get("/picks/today")
 def get_todays_picks():
-    """
-    Devuelve los picks del día. En producción, esto debería leer de
-    una tabla en tu base de datos (poblada por un job programado que
-    corre fetch_odds + build_features + ambos modelos + ensemble cada
-    pocas horas), no recalcular todo en cada request.
-    """
+    now = datetime.now()
+
+    cache_is_fresh = (
+        _cache["data"] is not None
+        and _cache["timestamp"] is not None
+        and now - _cache["timestamp"] < timedelta(hours=CACHE_HOURS)
+    )
+
+    if cache_is_fresh:
+        return _cache["data"]
+
     try:
-        # TODO: reemplazar por lectura real desde PostgreSQL
-        # Ejemplo de shape esperado de respuesta:
-        example_picks = [
-            {
-                "home_team": "New York Yankees",
-                "away_team": "Boston Red Sox",
-                "pick": "New York Yankees",
-                "model_probability": 0.58,
-                "market_probability": 0.51,
-                "edge": 0.07,
-                "confidence": 74,
-                "bookmaker": "draftkings",
-                "odds": -135,
-            }
-        ]
-        return {"date": pd.Timestamp.now().strftime("%Y-%m-%d"), "picks": example_picks}
+        picks_df = generate_picks()
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=503,
+            detail="Los modelos todavía no están disponibles en el servidor.",
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+    picks_list = picks_df.to_dict(orient="records") if not picks_df.empty else []
+
+    result = {"date": now.strftime("%Y-%m-%d"), "picks": picks_list}
+    _cache["data"] = result
+    _cache["timestamp"] = now
+    return result
 
 
 if __name__ == "__main__":
